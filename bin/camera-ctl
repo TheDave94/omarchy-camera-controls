@@ -1,0 +1,910 @@
+#!/usr/bin/env python3
+"""Camera Controls (Anker PowerConf C200 / A3369) controller for Omarchy.
+
+The Linux backend mirrors the behaviour reconstructed from AnkerWork.app:
+standard UVC controls are applied through v4l2-ctl and the values are kept in
+~/.config/omarchy-camera-controls/state (a legacy
+~/.config/ankerwork-toolbar/state is read if the new file does not exist yet).
+Vendor-only UVC extension controls (Optimize Brightness/HDR, field of view and
+pick-up mode) have no standard V4L2 mapping on Linux, so they are persisted in
+the same state file, exactly as the original Rust desktop tool saved them.
+
+Every command that reads or changes settings prints one JSON status snapshot,
+which the QML panel consumes directly.
+"""
+
+import copy
+import json
+import os
+import re
+import subprocess
+import sys
+
+HOME = os.environ.get("HOME", ".")
+STATE_OVERRIDE = os.environ.get("CAMERA_CONTROLS_STATE") or os.environ.get("ANKERWORK_STATE")
+DEVICE_OVERRIDE = os.environ.get("CAMERA_CONTROLS_DEVICE") or os.environ.get("ANKERWORK_DEVICE")
+
+# Values and defaults follow the AnkerWork A3369 UI (see the investigation's
+# MECHANICS.md). The state file stays compatible with the original Rust tool.
+DEFAULTS = {
+    "resolution": "1080P",
+    "fov": "95",
+    "fov_mode": "0",
+    "anti_flicker": "0",
+    "anti_flicker_hz": "60",
+    "hdr": "off",
+    "white_balance_mode": "auto",
+    "white_balance_k": "4500",
+    "focus_mode": "auto",
+    "focus": "300",
+    "pickup_mode": "0",
+    "brightness": "50",
+    "sharpness": "50",
+    "saturation": "50",
+    "contrast": "50",
+    "horizontal_flip": "off",
+    "zoom": "100",
+    "tilt": "0",
+    "pan": "0",
+}
+
+# Measured on the connected C200 over UVC; refreshed from v4l2-ctl at runtime.
+DEFAULT_RANGES = {
+    "brightness": {"min": 0, "max": 100, "step": 1, "default": 50},
+    "sharpness": {"min": 0, "max": 100, "step": 1, "default": 50},
+    "saturation": {"min": 0, "max": 100, "step": 1, "default": 50},
+    "contrast": {"min": 0, "max": 100, "step": 1, "default": 50},
+    "white_balance": {"min": 2300, "max": 6500, "step": 1, "default": 4500},
+    "focus": {"min": 300, "max": 650, "step": 1, "default": 300},
+    # UVC Camera Terminal selector 11: 1x..4x in 1/100x units.
+    "zoom": {"min": 100, "max": 400, "step": 1, "default": 100},
+    # Arc-seconds: 3600 per degree, measured limits +/-10 degrees.
+    "tilt": {"min": -36000, "max": 36000, "step": 3600, "default": 0},
+    "pan": {"min": -36000, "max": 36000, "step": 3600, "default": 0},
+}
+
+RESOLUTIONS = {
+    "360P": (640, 360),
+    "720P": (1280, 720),
+    "1080P": (1920, 1080),
+    "2K": (2560, 1440),
+}
+RES_BY_SIZE = {v: k for k, v in RESOLUTIONS.items()}
+
+# state key, v4l2 control name, range key
+RANGE_CONTROLS = [
+    ("brightness", "brightness", "brightness"),
+    ("sharpness", "sharpness", "sharpness"),
+    ("saturation", "saturation", "saturation"),
+    ("contrast", "contrast", "contrast"),
+    ("white_balance_k", "white_balance_temperature", "white_balance"),
+    ("focus", "focus_absolute", "focus"),
+    ("zoom", "zoom_absolute", "zoom"),
+    ("tilt", "tilt_absolute", "tilt"),
+    ("pan", "pan_absolute", "pan"),
+]
+
+# state key, candidate v4l2 controls, value kind
+CURRENT_CONTROLS = [
+    ("brightness", ["brightness"], "int"),
+    ("contrast", ["contrast"], "int"),
+    ("saturation", ["saturation"], "int"),
+    ("sharpness", ["sharpness"], "int"),
+    ("white_balance_k", ["white_balance_temperature"], "int"),
+    ("white_balance_mode", ["white_balance_temperature_auto", "white_balance_auto"], "auto"),
+    ("focus", ["focus_absolute"], "int"),
+    ("focus_mode", ["focus_auto", "focus_automatic_continuous"], "auto"),
+    ("zoom", ["zoom_absolute"], "int"),
+    ("tilt", ["tilt_absolute"], "int"),
+    ("pan", ["pan_absolute"], "int"),
+    ("anti_flicker", ["power_line_frequency"], "plf"),
+    ("horizontal_flip", ["horizontal_flip"], "bool"),
+]
+
+WB_AUTO_CONTROLS = ["white_balance_temperature_auto", "white_balance_auto"]
+FOCUS_AUTO_CONTROLS = ["focus_auto", "focus_automatic_continuous"]
+
+LABELS = {
+    "brightness": "brightness",
+    "sharpness": "sharpness",
+    "saturation": "saturation",
+    "contrast": "contrast",
+    "white_balance_k": "white balance",
+    "white_balance": "white balance",
+    "focus": "focus",
+    "zoom": "zoom",
+    "tilt": "tilt",
+    "pan": "pan",
+    "anti_flicker": "anti-flicker",
+    "resolution": "resolution",
+    "horizontal_flip": "horizontal flip",
+}
+
+USAGE = """Camera Controls (Anker PowerConf C200 / A3369) settings controller
+
+Usage: camera-ctl <command> [args]
+
+  status                  Print the current settings and device ranges as JSON
+  list                    Print saved settings as key: value lines
+  get <key>               Print one saved value
+  set <key> <value...>    Change one setting on the camera (if attached) and save
+  reset [all|image|frame] Restore defaults (image = picture card scope,
+                          frame = Angle & Frame card scope)
+  help                    Show this help
+
+Keys: resolution (360P|720P|1080P|2K), fov (65|78|95), fov-mode (0|1),
+      anti-flicker (off|50|60), hdr/optimize-brightness (on|off),
+      brightness|sharpness|saturation|contrast (0-100),
+      horizontal-flip (on|off), zoom (1x-4x), tilt <n>, pan <n>,
+      white-balance (auto | manual <2300-6500>),
+      white_balance_mode (auto|manual), white_balance_k <K>,
+      focus (auto | manual <n>), focus_mode (auto|manual), focus <n>,
+      pickup / pickup-mode (360|90)
+"""
+
+
+def legacy_state_path():
+    return os.path.join(HOME, ".config", "ankerwork-toolbar", "state")
+
+
+def state_path():
+    if STATE_OVERRIDE:
+        return STATE_OVERRIDE
+    return os.path.join(HOME, ".config", "omarchy-camera-controls", "state")
+
+
+def load_state():
+    state = dict(DEFAULTS)
+    path = state_path()
+    if not STATE_OVERRIDE and not os.path.exists(path):
+        legacy = legacy_state_path()
+        if os.path.exists(legacy):
+            path = legacy
+    try:
+        with open(path, "r", encoding="utf-8") as fh:
+            for line in fh:
+                if "=" not in line:
+                    continue
+                key, value = line.split("=", 1)
+                key = key.strip()
+                if key:
+                    state[key] = value.strip()
+    except OSError:
+        pass
+    return state
+
+
+def save_state(state):
+    path = state_path()
+    parent = os.path.dirname(path)
+    if parent:
+        try:
+            os.makedirs(parent, exist_ok=True)
+        except OSError as exc:
+            raise RuntimeError("cannot create state folder: %s" % exc)
+    try:
+        with open(path, "w", encoding="utf-8") as fh:
+            for key in sorted(state):
+                fh.write("%s=%s\n" % (key, state[key]))
+    except OSError as exc:
+        raise RuntimeError("cannot save settings: %s" % exc)
+
+
+def find_device():
+    if DEVICE_OVERRIDE:
+        return DEVICE_OVERRIDE
+    base = "/sys/class/video4linux"
+    try:
+        names = sorted(
+            os.listdir(base),
+            key=lambda n: int(re.sub(r"\D", "", n) or "9999"),
+        )
+    except OSError:
+        return ""
+    matches = []
+    for name in names:
+        try:
+            with open(os.path.join(base, name, "name"), "r", encoding="utf-8") as fh:
+                card = fh.read().strip()
+        except OSError:
+            continue
+        lower = card.lower()
+        if any(tok in lower for tok in ("anker", "powerconf", "c200", "a3369")):
+            node = os.path.join("/dev", name)
+            if os.path.exists(node):
+                priority = 0 if ("c200" in lower or "powerconf" in lower) else 1
+                matches.append((priority, node))
+    if matches:
+        matches.sort()
+        return matches[0][1]
+    return ""
+
+
+def run_v4l2(dev, args):
+    cmd = ["v4l2-ctl", "-d", dev] + args
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, timeout=5)
+    except FileNotFoundError:
+        return None, "v4l2-ctl not found (install v4l-utils)"
+    except subprocess.TimeoutExpired:
+        return None, "v4l2-ctl timed out"
+    except OSError as exc:
+        return None, "v4l2-ctl failed: %s" % exc
+    if proc.returncode != 0:
+        detail = proc.stderr.strip() or proc.stdout.strip()
+        return None, detail or ("v4l2-ctl exited with %d" % proc.returncode)
+    return proc.stdout, None
+
+
+def parse_controls(text):
+    controls = {}
+    for line in text.splitlines():
+        if "=" not in line or ":" not in line:
+            continue
+        name = line.split(None, 1)[0]
+        if not re.match(r"^[a-z0-9_]+$", name):
+            continue
+        fields = {}
+        for token in line.split():
+            if "=" in token:
+                k, v = token.split("=", 1)
+                fields[k] = v.rstrip(",")
+        # Bool controls (focus_auto, white_balance_temperature_auto,
+        # horizontal_flip, ...) print "default=N value=N" with no min/max in
+        # v4l2-ctl --list-ctrls, so treat them as the 0/1 range they are.
+        if "min" in fields and "max" in fields:
+            try:
+                entry = {
+                    "min": int(fields["min"]),
+                    "max": int(fields["max"]),
+                    "step": max(1, int(fields.get("step", "1") or "1")),
+                    "default": int(fields.get("default", fields["min"])),
+                    "value": int(fields["value"]) if "value" in fields else None,
+                }
+            except ValueError:
+                continue
+        elif "default" in fields or "value" in fields:
+            try:
+                entry = {
+                    "min": 0,
+                    "max": 1,
+                    "step": 1,
+                    "default": int(fields.get("default", fields.get("value", "0"))),
+                    "value": int(fields["value"]) if "value" in fields else None,
+                }
+            except ValueError:
+                continue
+        else:
+            continue
+        controls[name] = entry
+    return controls
+
+
+def read_device():
+    dev_path = find_device()
+    info = {
+        "connected": False,
+        "device": dev_path,
+        "source": "state",
+        "error": "",
+        "message": "",
+        "controls": {},
+        "ranges": copy.deepcopy(DEFAULT_RANGES),
+    }
+    if not dev_path:
+        info["message"] = "No Anker PowerConf C200 detected"
+        return info
+    if not os.path.exists(dev_path):
+        info["message"] = "Camera device not found: %s" % dev_path
+        return info
+
+    out, err = run_v4l2(dev_path, ["--list-ctrls"])
+    if err:
+        info["error"] = err
+        return info
+    controls = parse_controls(out or "")
+    if not controls:
+        info["error"] = "No V4L2 controls reported by %s" % dev_path
+        return info
+    info["controls"] = controls
+    info["connected"] = True
+    info["source"] = "v4l2-ctl %s" % dev_path
+
+    for _state_key, ctrl_name, range_key in RANGE_CONTROLS:
+        ctrl = controls.get(ctrl_name)
+        if not ctrl:
+            continue
+        info["ranges"][range_key] = {
+            "min": ctrl["min"],
+            "max": ctrl["max"],
+            "step": max(1, ctrl["step"]),
+            "default": max(ctrl["min"], min(ctrl["max"], ctrl["default"])),
+        }
+
+    fmt_out, fmt_err = run_v4l2(dev_path, ["--get-fmt-video"])
+    if not fmt_err and fmt_out:
+        match = re.search(r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)", fmt_out)
+        if match:
+            size = (int(match.group(1)), int(match.group(2)))
+            res = RES_BY_SIZE.get(size)
+            if res:
+                info["resolution"] = res
+    return info
+
+
+def has_ctrl(devinfo, names):
+    controls = devinfo.get("controls") or {}
+    return any(name in controls for name in names)
+
+
+def merge_device_into_state(state, devinfo):
+    """Apply the camera's live values onto the saved state. Returns changed."""
+    if not devinfo.get("connected"):
+        return False
+    controls = devinfo.get("controls") or {}
+    values = []
+    for state_key, names, kind in CURRENT_CONTROLS:
+        for ctrl_name in names:
+            ctrl = controls.get(ctrl_name)
+            if not ctrl or ctrl.get("value") is None:
+                continue
+            value = ctrl["value"]
+            if kind == "int":
+                new = str(value)
+            elif kind == "auto":
+                new = "auto" if value != 0 else "manual"
+            elif kind == "plf":
+                new = {1: "50", 2: "60"}.get(value, "0")
+            else:
+                new = "on" if value != 0 else "off"
+            values.append((state_key, new))
+            break
+
+    merged_modes = {}
+    for state_key, new in values:
+        if state_key in ("white_balance_mode", "focus_mode"):
+            merged_modes[state_key] = new
+
+    changed = False
+    for state_key, new in values:
+        # While an auto control is on, the camera's manual value is stale (it
+        # was not applied); keep the saved slider value so switching to manual
+        # after a reset uses the default rather than the old temperature/focus.
+        if state_key == "white_balance_k" and merged_modes.get("white_balance_mode", "auto") == "auto":
+            continue
+        if state_key == "focus" and merged_modes.get("focus_mode", "auto") == "auto":
+            continue
+        if state.get(state_key) != new:
+            state[state_key] = new
+            changed = True
+        if state_key == "anti_flicker" and new in ("50", "60"):
+            if state.get("anti_flicker_hz") != new:
+                state["anti_flicker_hz"] = new
+                changed = True
+    res = devinfo.get("resolution")
+    if res and state.get("resolution") != res:
+        state["resolution"] = res
+        changed = True
+    return changed
+
+
+def parse_int(value, fallback):
+    try:
+        return int(str(value).strip())
+    except (TypeError, ValueError):
+        return fallback
+
+
+def clamp(value, low, high):
+    return max(low, min(high, value))
+
+
+def typed_state(state, ranges):
+    def ranged(key, range_key):
+        r = ranges[range_key]
+        return clamp(parse_int(state.get(key), r["default"]), r["min"], r["max"])
+
+    resolution = str(state.get("resolution", "1080P")).upper()
+    if resolution not in RESOLUTIONS:
+        resolution = "1080P"
+    fov = str(state.get("fov", "95")).strip().rstrip("°")
+    if fov not in ("65", "78", "95"):
+        fov = "95"
+    anti = str(state.get("anti_flicker", "0")).strip().lower()
+    anti = {"off": "0", "50hz": "50", "60hz": "60"}.get(anti, anti)
+    if anti not in ("0", "50", "60"):
+        anti = "0"
+    hz = str(state.get("anti_flicker_hz", "60")).strip()
+    if hz not in ("50", "60"):
+        hz = "60"
+    pickup = str(state.get("pickup_mode", "0")).strip().rstrip("°")
+    pickup = "90" if pickup in ("90", "90deg") else "0"
+    return {
+        "resolution": resolution,
+        "fov": int(fov),
+        "fov_mode": 1 if str(state.get("fov_mode", "0")).strip() == "1" else 0,
+        "anti_flicker": int(anti),
+        "anti_flicker_hz": int(hz),
+        "hdr": str(state.get("hdr", "off")).strip().lower() in ("on", "1", "true"),
+        "white_balance_mode": "manual"
+        if str(state.get("white_balance_mode", "auto")).strip().lower() == "manual"
+        else "auto",
+        "white_balance_k": ranged("white_balance_k", "white_balance"),
+        "focus_mode": "manual"
+        if str(state.get("focus_mode", "auto")).strip().lower() == "manual"
+        else "auto",
+        "focus": ranged("focus", "focus"),
+        "pickup_mode": int(pickup),
+        "brightness": ranged("brightness", "brightness"),
+        "sharpness": ranged("sharpness", "sharpness"),
+        "saturation": ranged("saturation", "saturation"),
+        "contrast": ranged("contrast", "contrast"),
+        "horizontal_flip": str(state.get("horizontal_flip", "off")).strip().lower()
+        in ("on", "1", "true"),
+        "zoom": ranged("zoom", "zoom"),
+        "tilt": ranged("tilt", "tilt"),
+        "pan": ranged("pan", "pan"),
+    }
+
+
+def stored_only_keys(devinfo):
+    if not devinfo.get("connected"):
+        return []
+    out = ["hdr", "fov", "pickup_mode"]
+    if not has_ctrl(devinfo, ["power_line_frequency"]):
+        out.append("anti_flicker")
+    if not has_ctrl(devinfo, WB_AUTO_CONTROLS) or not has_ctrl(
+        devinfo, ["white_balance_temperature"]
+    ):
+        out.append("white_balance")
+    if not has_ctrl(devinfo, FOCUS_AUTO_CONTROLS) or not has_ctrl(
+        devinfo, ["focus_absolute"]
+    ):
+        out.append("focus")
+    for key, ctrl_name in (
+        ("brightness", "brightness"),
+        ("sharpness", "sharpness"),
+        ("saturation", "saturation"),
+        ("contrast", "contrast"),
+        ("zoom", "zoom_absolute"),
+        ("tilt", "tilt_absolute"),
+        ("pan", "pan_absolute"),
+        ("horizontal_flip", "horizontal_flip"),
+    ):
+        if not has_ctrl(devinfo, [ctrl_name]):
+            out.append(key)
+    return out
+
+
+def status_payload(notes=None):
+    devinfo = read_device()
+    state = load_state()
+    if devinfo.get("connected"):
+        changed = merge_device_into_state(state, devinfo)
+        if changed:
+            try:
+                save_state(state)
+            except RuntimeError as exc:
+                devinfo["error"] = str(exc)
+    payload = {
+        "ok": True,
+        "connected": bool(devinfo.get("connected")),
+        "device": devinfo.get("device") or "",
+        "source": devinfo.get("source") or "state",
+        "message": devinfo.get("message") or "",
+        "error": devinfo.get("error") or "",
+        "state": typed_state(state, devinfo["ranges"]),
+        "ranges": devinfo["ranges"],
+        "stored_only": stored_only_keys(devinfo),
+        "notes": list(notes or []),
+    }
+    return payload
+
+
+class Applier(object):
+    def __init__(self, devinfo):
+        self.devinfo = devinfo
+        self.dev = (devinfo.get("device") or "") if devinfo.get("connected") else ""
+        self.notes = []
+
+    def set_ctrl(self, names, value, label=None):
+        if not self.dev:
+            return False
+        controls = self.devinfo.get("controls") or {}
+        ctrl_name = next((n for n in names if n in controls), None)
+        if not ctrl_name:
+            return False
+        _out, err = run_v4l2(self.dev, ["--set-ctrl=%s=%s" % (ctrl_name, value)])
+        if err:
+            self.notes.append("%s: %s" % (label or ctrl_name, err))
+            return False
+        return True
+
+    def set_resolution(self, resolution):
+        if not self.dev:
+            return False
+        width, height = RESOLUTIONS[resolution]
+        _out, err = run_v4l2(
+            self.dev, ["--set-fmt-video=width=%d,height=%d" % (width, height)]
+        )
+        if err:
+            self.notes.append("resolution: %s" % err)
+            return False
+        return True
+
+
+def apply_after_set(key, state, ap):
+    if key == "resolution":
+        res = str(state.get("resolution", "1080P")).upper()
+        if res in RESOLUTIONS:
+            ap.set_resolution(res)
+    elif key == "anti_flicker":
+        code = str(state.get("anti_flicker", "0"))
+        plf = {"0": 0, "50": 1, "60": 2}.get(code, 0)
+        ap.set_ctrl(["power_line_frequency"], plf, LABELS["anti_flicker"])
+    elif key in ("brightness", "sharpness", "saturation", "contrast"):
+        ap.set_ctrl([key], state.get(key, DEFAULTS[key]), LABELS[key])
+    elif key == "horizontal_flip":
+        on = state.get("horizontal_flip") == "on"
+        ap.set_ctrl(["horizontal_flip"], 1 if on else 0, LABELS["horizontal_flip"])
+    elif key == "zoom":
+        ap.set_ctrl(["zoom_absolute"], state.get("zoom", "100"), LABELS["zoom"])
+    elif key in ("tilt", "pan"):
+        ap.set_ctrl(
+            ["%s_absolute" % key], state.get(key, "0"), LABELS[key]
+        )
+    elif key == "white_balance_mode":
+        auto = state.get("white_balance_mode", "auto") != "manual"
+        ap.set_ctrl(WB_AUTO_CONTROLS, 1 if auto else 0, "auto white balance")
+        if not auto:
+            ap.set_ctrl(
+                ["white_balance_temperature"],
+                state.get("white_balance_k", DEFAULTS["white_balance_k"]),
+                LABELS["white_balance_k"],
+            )
+    elif key == "white_balance_k":
+        if state.get("white_balance_mode") == "manual":
+            ap.set_ctrl(
+                ["white_balance_temperature"],
+                state.get("white_balance_k", DEFAULTS["white_balance_k"]),
+                LABELS["white_balance_k"],
+            )
+    elif key == "focus_mode":
+        auto = state.get("focus_mode", "auto") != "manual"
+        ap.set_ctrl(FOCUS_AUTO_CONTROLS, 1 if auto else 0, "auto focus")
+        if not auto:
+            ap.set_ctrl(
+                ["focus_absolute"], state.get("focus", DEFAULTS["focus"]), LABELS["focus"]
+            )
+    elif key == "focus":
+        if state.get("focus_mode") == "manual":
+            ap.set_ctrl(
+                ["focus_absolute"], state.get("focus", DEFAULTS["focus"]), LABELS["focus"]
+            )
+
+
+def parse_on_off(text):
+    value = text.strip().lower()
+    if value in ("on", "true", "1"):
+        return "on"
+    if value in ("off", "false", "0"):
+        return "off"
+    return None
+
+
+def validate_and_store(key, tokens, state, ranges):
+    """Validate input, update state, return canonical key or raise ValueError."""
+    joined = " ".join(tokens).strip()
+    lowered = joined.lower()
+
+    if key == "resolution":
+        value = joined.upper()
+        if value not in RESOLUTIONS:
+            raise ValueError("resolution must be 360P, 720P, 1080P or 2K")
+        state["resolution"] = value
+        return "resolution"
+
+    if key == "fov":
+        value = joined.rstrip("°").strip()
+        if value not in ("65", "78", "95"):
+            raise ValueError("fov must be 65, 78 or 95")
+        state["fov"] = value
+        return "fov"
+
+    if key in ("anti-flicker", "anti_flicker"):
+        value = lowered.replace(" ", "")
+        if value in ("off", "0"):
+            code = "0"
+        elif value in ("50", "50hz"):
+            code = "50"
+        elif value in ("60", "60hz"):
+            code = "60"
+        else:
+            raise ValueError("anti-flicker must be off, 50 or 60")
+        state["anti_flicker"] = code
+        if code in ("50", "60"):
+            state["anti_flicker_hz"] = code
+        return "anti_flicker"
+
+    if key in ("hdr", "optimize-brightness", "optimize_brightness"):
+        value = parse_on_off(joined)
+        if value is None:
+            raise ValueError("optimize-brightness must be on or off")
+        state["hdr"] = value
+        return "hdr"
+
+    if key in ("brightness", "sharpness", "saturation", "contrast"):
+        number = parse_int(joined, None)
+        r = ranges[key]
+        if number is None or not (r["min"] <= number <= r["max"]):
+            raise ValueError(
+                "%s must be %d-%d" % (key, r["min"], r["max"])
+            )
+        state[key] = str(number)
+        return key
+
+    if key in ("horizontal-flip", "horizontal_flip"):
+        value = parse_on_off(joined)
+        if value is None:
+            raise ValueError("horizontal-flip must be on or off")
+        state["horizontal_flip"] = value
+        return "horizontal_flip"
+
+    if key == "zoom":
+        raw = joined.lower().rstrip("x").strip()
+        try:
+            number = float(raw)
+        except ValueError:
+            raise ValueError("zoom must be between 1x and 4x")
+        if number <= 4.0:
+            value = int(round(number * 100.0))
+        else:
+            value = int(round(number))
+        r = ranges["zoom"]
+        if not (r["min"] <= value <= r["max"]):
+            raise ValueError("zoom must be between 1x and 4x")
+        state["zoom"] = str(value)
+        return "zoom"
+
+    if key in ("tilt", "pan"):
+        number = parse_int(joined, None)
+        r = ranges[key]
+        if number is None or not (r["min"] <= number <= r["max"]):
+            raise ValueError(
+                "%s must be a whole number from %d to %d (arc-seconds; 3600 = 1 degree)"
+                % (key, r["min"], r["max"])
+            )
+        state[key] = str(number)
+        return key
+
+    if key in ("fov-mode", "fov_mode"):
+        value = joined.strip()
+        if value not in ("0", "1"):
+            raise ValueError("fov-mode must be 0 (angles) or 1 (frame and zoom)")
+        state["fov_mode"] = value
+        return "fov_mode"
+
+    if key in ("white-balance", "white_balance"):
+        mode = tokens[0].lower() if tokens else ""
+        if mode == "auto":
+            state["white_balance_mode"] = "auto"
+            return "white_balance_mode"
+        if mode == "manual":
+            number = parse_int(tokens[1], None) if len(tokens) > 1 else None
+            r = ranges["white_balance"]
+            if number is None or not (r["min"] <= number <= r["max"]):
+                raise ValueError(
+                    "white balance must be %d-%d K" % (r["min"], r["max"])
+                )
+            state["white_balance_mode"] = "manual"
+            state["white_balance_k"] = str(number)
+            return "white_balance_mode"
+        raise ValueError("usage: set white-balance auto | manual <%d-%d>" % (
+            ranges["white_balance"]["min"], ranges["white_balance"]["max"]))
+
+    if key == "white_balance_mode":
+        mode = joined.lower()
+        if mode not in ("auto", "manual"):
+            raise ValueError("white_balance_mode must be auto or manual")
+        state["white_balance_mode"] = mode
+        return "white_balance_mode"
+
+    if key == "white_balance_k":
+        number = parse_int(joined, None)
+        r = ranges["white_balance"]
+        if number is None or not (r["min"] <= number <= r["max"]):
+            raise ValueError("white balance must be %d-%d K" % (r["min"], r["max"]))
+        state["white_balance_k"] = str(number)
+        return "white_balance_k"
+
+    if key == "focus_mode":
+        mode = joined.lower()
+        if mode not in ("auto", "manual"):
+            raise ValueError("focus_mode must be auto or manual")
+        state["focus_mode"] = mode
+        return "focus_mode"
+
+    if key == "focus":
+        first = tokens[0].lower() if tokens else ""
+        if first == "auto":
+            state["focus_mode"] = "auto"
+            return "focus_mode"
+        if first == "manual":
+            number = parse_int(tokens[1], None) if len(tokens) > 1 else None
+            r = ranges["focus"]
+            if number is None or not (r["min"] <= number <= r["max"]):
+                raise ValueError("focus must be %d-%d" % (r["min"], r["max"]))
+            state["focus_mode"] = "manual"
+            state["focus"] = str(number)
+            return "focus_mode"
+        number = parse_int(joined, None)
+        r = ranges["focus"]
+        if number is None or not (r["min"] <= number <= r["max"]):
+            raise ValueError("focus must be %d-%d" % (r["min"], r["max"]))
+        state["focus"] = str(number)
+        return "focus"
+
+    if key in ("pickup", "pickup-mode", "pickup_mode"):
+        value = joined.rstrip("°").strip().lower()
+        if value in ("360", "360deg", "0"):
+            state["pickup_mode"] = "0"
+        elif value in ("90", "90deg", "90"):
+            state["pickup_mode"] = "90"
+        else:
+            raise ValueError("pickup must be 360 or 90")
+        return "pickup_mode"
+
+    raise ValueError("unknown setting: %s" % key)
+
+
+def do_reset(scope, devinfo):
+    state = load_state()
+    if devinfo.get("connected"):
+        merge_device_into_state(state, devinfo)
+    ranges = devinfo["ranges"]
+    ap = Applier(devinfo)
+    scope = (scope or "all").lower()
+
+    def default_of(range_key):
+        return str(ranges[range_key]["default"])
+
+    if scope == "image":
+        state["brightness"] = default_of("brightness")
+        state["sharpness"] = default_of("sharpness")
+        state["saturation"] = default_of("saturation")
+        state["contrast"] = default_of("contrast")
+        state["white_balance_mode"] = "auto"
+        state["white_balance_k"] = default_of("white_balance")
+        state["focus_mode"] = "auto"
+        state["focus"] = default_of("focus")
+        state["horizontal_flip"] = "off"
+        order = [
+            "brightness",
+            "sharpness",
+            "saturation",
+            "contrast",
+            "white_balance_mode",
+            "focus_mode",
+            "horizontal_flip",
+        ]
+    elif scope == "frame":
+        state["tilt"] = default_of("tilt")
+        state["pan"] = default_of("pan")
+        state["zoom"] = default_of("zoom")
+        state["fov"] = "95"
+        order = ["tilt", "pan", "zoom", "fov"]
+    elif scope == "all":
+        state = dict(DEFAULTS)
+        state["brightness"] = default_of("brightness")
+        state["sharpness"] = default_of("sharpness")
+        state["saturation"] = default_of("saturation")
+        state["contrast"] = default_of("contrast")
+        state["white_balance_k"] = default_of("white_balance")
+        state["focus"] = default_of("focus")
+        state["zoom"] = default_of("zoom")
+        state["tilt"] = default_of("tilt")
+        state["pan"] = default_of("pan")
+        order = [
+            "brightness",
+            "sharpness",
+            "saturation",
+            "contrast",
+            "white_balance_mode",
+            "focus_mode",
+            "horizontal_flip",
+            "zoom",
+            "tilt",
+            "pan",
+            "anti_flicker",
+            "hdr",
+            "fov",
+            "pickup_mode",
+            "resolution",
+        ]
+    else:
+        raise ValueError("reset scope must be all, image or frame")
+
+    for key in order:
+        apply_after_set(key, state, ap)
+    save_state(state)
+    return ap.notes
+
+
+def emit(payload):
+    sys.stdout.write(json.dumps(payload, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def main(argv):
+    if not argv or argv[0] in ("help", "-h", "--help"):
+        sys.stdout.write(USAGE)
+        return 0
+
+    command = argv[0]
+    if command == "status":
+        emit(status_payload())
+        return 0
+
+    if command in ("list", "show"):
+        state = load_state()
+        for key in sorted(state):
+            sys.stdout.write("%s: %s\n" % (key, state[key]))
+        return 0
+
+    if command == "get":
+        if len(argv) < 2:
+            sys.stderr.write("usage: get <key>\n")
+            return 2
+        state = load_state()
+        if argv[1] not in state:
+            sys.stderr.write("unknown setting: %s\n" % argv[1])
+            return 2
+        sys.stdout.write(state[argv[1]] + "\n")
+        return 0
+
+    if command == "set":
+        if len(argv) < 3:
+            sys.stderr.write("usage: set <key> <value...>\n")
+            return 2
+        key = argv[1]
+        tokens = argv[2:]
+        devinfo = read_device()
+        state = load_state()
+        if devinfo.get("connected"):
+            merge_device_into_state(state, devinfo)
+        try:
+            canonical = validate_and_store(key, tokens, state, devinfo["ranges"])
+        except ValueError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 2
+        ap = Applier(devinfo)
+        apply_after_set(canonical, state, ap)
+        try:
+            save_state(state)
+        except RuntimeError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
+        emit(status_payload(notes=ap.notes))
+        return 0
+
+    if command == "reset":
+        scope = argv[1] if len(argv) > 1 else "all"
+        devinfo = read_device()
+        try:
+            notes = do_reset(scope, devinfo)
+        except ValueError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 2
+        except RuntimeError as exc:
+            sys.stderr.write(str(exc) + "\n")
+            return 1
+        emit(status_payload(notes=notes))
+        return 0
+
+    sys.stderr.write("unknown command: %s\n" % command)
+    sys.stderr.write("try: camera-ctl help\n")
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main(sys.argv[1:]))

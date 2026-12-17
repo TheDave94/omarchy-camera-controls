@@ -1,0 +1,6 @@
+__pycache__/
+*.pyc
+logs/
+.claude/handoffs/
+.DS_Store
+COMMIT_MSG.txt

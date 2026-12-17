@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "io.github.thedave94.camera-controls",
+  "name": "Camera Controls",
+  "version": "0.1.0",
+  "author": "TheDave94",
+  "license": "MIT",
+  "description": "Unofficial camera controls for the Anker PowerConf C200 (A3369) and compatible UVC cameras: resolution, field of view, frame and zoom, anti-flicker, picture, white balance, focus and pick-up mode.",
+  "kinds": [
+    "bar-widget"
+  ],
+  "entryPoints": {
+    "barWidget": "Panel.qml"
+  },
+  "barWidget": {
+    "displayName": "Camera Controls",
+    "description": "Camera settings panel for supported UVC cameras; click the camera icon in the bar.",
+    "category": "Media",
+    "allowMultiple": false,
+    "defaultSection": "right"
+  }
+}

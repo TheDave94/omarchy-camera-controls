@@ -38,9 +38,9 @@ toggle, `r` refreshes, `v`/`i`/`s` (or `1`/`2`/`3`) switch tabs, `Esc` closes.
 - Omarchy or Nixarchy desktop (Quickshell shell plugin API).
 - `python3` on the session `PATH` (provided by both Omarchy and Nixarchy).
 - `v4l2-ctl` from **v4l-utils** on the session `PATH`:
-- Note: on NixOS `nix profile add nixpkgs#v4l-utils` installs it per-user without a rebuild.
   - Omarchy / Arch: `sudo pacman -S v4l-utils`
-  - Nixarchy / NixOS: add `pkgs.v4l-utils` to `environment.systemPackages`.
+  - Nixarchy / NixOS: add `pkgs.v4l-utils` to `environment.systemPackages`, or
+    install per-user without a rebuild with `nix profile add nixpkgs#v4l-utils`.
 - Node.js is only needed for the optional Store.js test in `bin/verify.sh`.
 
 The plugin runs no daemon; it invokes `bin/camera-ctl` at shell startup, when
@@ -52,10 +52,10 @@ the panel opens, and when a control changes.
 
 Copy this repository folder into
 `~/.config/omarchy/plugins/io.github.thedave94.camera-controls`, or install it
-from git once published:
+from GitHub:
 
 ```bash
-omarchy plugin add "$REPO_URL" --enable
+omarchy plugin add https://github.com/TheDave94/omarchy-camera-controls.git --enable
 ```
 
 If it is already in the plugins directory:
@@ -77,15 +77,8 @@ omarchy plugin validate .
 programs.nixarchy.plugins.camera-controls.src = ./omarchy-camera-controls;
 ```
 
-For a published repository, pin it with `pkgs.fetchgit`:
-
-```nix
-programs.nixarchy.plugins.camera-controls.src = pkgs.fetchgit {
-  url = "https://github.com/TheDave94/omarchy-camera-controls.git";
-  rev = "0000000000000000000000000000000000000000";
-  hash = "sha256-AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=";
-};
-```
+For a pinned checkout, point `src` at a flake input or a `pkgs.fetchgit`
+pinned to a commit of `https://github.com/TheDave94/omarchy-camera-controls.git`.
 
 Then enable it once in **Setup → Plugins** or:
 
@@ -105,13 +98,15 @@ is read so settings carry over.
 | Panel control | Backend on Linux |
 |---|---|
 | Brightness / Sharpness / Saturation / Contrast Ratio | `brightness`, `sharpness`, `saturation`, `contrast` |
-| Auto White Balance + temperature | `white_balance_temperature_auto`, `white_balance_temperature` |
+| Auto White Balance + temperature | `white_balance_automatic` (or `white_balance_temperature_auto`), `white_balance_temperature` |
 | Auto Focus + focus | `focus_auto`, `focus_absolute` |
 | Anti-Flicker off / 50 / 60 Hz | `power_line_frequency` 0 / 1 / 2 (off keeps the last frequency, default 60) |
 | Resolution | `--set-fmt-video=width=…,height=…` and `--get-fmt-video`; the video viewer must be closed while changing format (V4L2 returns EBUSY while streaming) |
 | Zoom / Tilt / Pan | `zoom_absolute`, `tilt_absolute`, `pan_absolute` |
 | Horizontal Flip | standard `horizontal_flip` if exposed, else UVC extension unit 6 selector `0x11` |
 | Optimize Brightness (HDR), Field of view, Pick-Up Mode | UVC extension unit 6 selectors `0x13` / `0x10` via `UVCIOC_CTRL_QUERY` on the video node; stored in state when unavailable |
+
+Source of truth: Forgejo (`git.flamingistan.com/David/omarchy-camera-controls`); public mirror on GitHub.
 
 The device is auto-detected from `/sys/class/video4linux/*/name` (Anker /
 PowerConf / C200 / A3369). Set `CAMERA_CONTROLS_DEVICE=/dev/videoN` to choose

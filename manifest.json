@@ -18,5 +18,6 @@
     "category": "Media",
     "allowMultiple": false,
     "defaultSection": "right"
-  }
+  },
+  "homepage": "https://github.com/TheDave94/omarchy-camera-controls"
 }

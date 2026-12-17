@@ -142,6 +142,18 @@ bin/camera-ctl reset frame
 bin/camera-ctl reset
 ```
 
+## Removal
+
+```bash
+omarchy plugin disable io.github.thedave94.camera-controls
+omarchy plugin remove io.github.thedave94.camera-controls
+```
+
+## License
+
+MIT — see [LICENSE](LICENSE). This is an unofficial community plugin and is
+not affiliated with or endorsed by Anker.
+
 ## Tests
 
 ```bash

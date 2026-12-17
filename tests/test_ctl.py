@@ -305,7 +305,7 @@ class CtlTest(unittest.TestCase):
         self.clear_log()
         data = self.set("resolution", "2k")
         self.assertEqual(data["state"]["resolution"], "2K")
-        self.assertTrue(any("--set-fmt-video=width=2560,height=1440" in l for l in self.log_lines()))
+        self.assertTrue(any("--set-fmt-video=width=2560,height=1440,pixelformat=MJPG" in l for l in self.log_lines()))
         self.assertEqual(self.read_device()["format"], [2560, 1440])
         self.clear_log()
         state = self.read_device()

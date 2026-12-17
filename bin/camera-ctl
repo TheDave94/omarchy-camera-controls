@@ -635,14 +635,26 @@ class Applier(object):
         if not self.dev:
             return False
         width, height = RESOLUTIONS[resolution]
+        # The C200 only offers >640x480 in MJPG/H264; YUYV is capped at 640x480.
         _out, err = run_v4l2(
-            self.dev, ["--set-fmt-video=width=%d,height=%d" % (width, height)]
+            self.dev,
+            ["--set-fmt-video=width=%d,height=%d,pixelformat=MJPG" % (width, height)],
         )
         if err:
             if "busy" in err.lower():
                 err = "camera is busy (close the video viewer to change resolution)"
             self.notes.append("resolution: %s" % err)
             return False
+        fmt_out, fmt_err = run_v4l2(self.dev, ["--get-fmt-video"])
+        if not fmt_err and fmt_out:
+            match = re.search(r"Width/Height\s*:\s*(\d+)\s*/\s*(\d+)", fmt_out)
+            if match:
+                actual = (int(match.group(1)), int(match.group(2)))
+                if actual != (width, height):
+                    self.notes.append(
+                        "resolution: camera stayed at %dx%d" % actual
+                    )
+                    return False
         return True
 
     def set_xu_byte(self, selector, value, label):

@@ -5,15 +5,18 @@ The Linux backend mirrors the behaviour reconstructed from AnkerWork.app:
 standard UVC controls are applied through v4l2-ctl and the values are kept in
 ~/.config/omarchy-camera-controls/state (a legacy
 ~/.config/ankerwork-toolbar/state is read if the new file does not exist yet).
-Vendor-only UVC extension controls (Optimize Brightness/HDR, field of view and
-pick-up mode) have no standard V4L2 mapping on Linux, so they are persisted in
-the same state file, exactly as the original Rust desktop tool saved them.
+Vendor-only UVC extension controls (Optimize Brightness/HDR, horizontal flip,
+field of view and pick-up mode) have no standard V4L2 mapping on Linux; they
+are applied through the UVC extension-unit ioctl (UVCIOC_CTRL_QUERY on the
+/dev/video node) and persisted in the same state file when unavailable.
 
 Every command that reads or changes settings prints one JSON status snapshot,
 which the QML panel consumes directly.
 """
 
 import copy
+import ctypes
+import fcntl
 import json
 import os
 import re
@@ -91,7 +94,7 @@ CURRENT_CONTROLS = [
     ("saturation", ["saturation"], "int"),
     ("sharpness", ["sharpness"], "int"),
     ("white_balance_k", ["white_balance_temperature"], "int"),
-    ("white_balance_mode", ["white_balance_temperature_auto", "white_balance_auto"], "auto"),
+    ("white_balance_mode", ["white_balance_automatic", "white_balance_temperature_auto", "white_balance_auto"], "auto"),
     ("focus", ["focus_absolute"], "int"),
     ("focus_mode", ["focus_auto", "focus_automatic_continuous"], "auto"),
     ("zoom", ["zoom_absolute"], "int"),
@@ -101,8 +104,76 @@ CURRENT_CONTROLS = [
     ("horizontal_flip", ["horizontal_flip"], "bool"),
 ]
 
-WB_AUTO_CONTROLS = ["white_balance_temperature_auto", "white_balance_auto"]
+WB_AUTO_CONTROLS = ["white_balance_automatic", "white_balance_temperature_auto", "white_balance_auto"]
 FOCUS_AUTO_CONTROLS = ["focus_auto", "focus_automatic_continuous"]
+
+# UVC extension unit used by the AnkerWork C200 vendor controls. The kernel
+# uvcvideo driver exposes it through UVCIOC_CTRL_QUERY on the video node, so
+# no usbfs/root access is needed.
+UVC_XU_UNIT = 6
+UVC_XU_FOV_PICKUP = 0x10
+UVC_XU_HFLIP = 0x11
+UVC_XU_HDR = 0x13
+UVC_GET_CUR = 0x81
+UVC_GET_LEN = 0x85
+UVC_SET_CUR = 0x01
+
+
+class _UvcXuQuery(ctypes.Structure):
+    _fields_ = [
+        ("unit", ctypes.c_uint8),
+        ("selector", ctypes.c_uint8),
+        ("query", ctypes.c_uint8),
+        ("size", ctypes.c_uint16),
+        ("data", ctypes.c_void_p),
+    ]
+
+
+_UVCIOC_CTRL_QUERY = (
+    (3 << 30)
+    | (ctypes.sizeof(_UvcXuQuery) << 16)
+    | (ord("u") << 8)
+    | 0x21
+)
+
+
+def xu_control(dev, selector, query=UVC_GET_CUR, data=None):
+    """Read or write one UVC extension-unit control. Returns (data, error)."""
+    if not dev or not os.path.exists(dev):
+        return None, "camera device not available"
+    try:
+        fd = os.open(dev, os.O_RDWR)
+    except OSError as exc:
+        return None, str(exc)
+    try:
+        if data is None:
+            len_buf = (ctypes.c_ubyte * 2)()
+            len_q = _UvcXuQuery(
+                UVC_XU_UNIT, selector, UVC_GET_LEN, 2, ctypes.addressof(len_buf)
+            )
+            try:
+                fcntl.ioctl(fd, _UVCIOC_CTRL_QUERY, len_q)
+            except OSError as exc:
+                return None, str(exc)
+            size = len_buf[0] | (len_buf[1] << 8)
+            if size <= 0 or size > 256:
+                return None, "invalid UVC control length %d" % size
+            buf = (ctypes.c_ubyte * size)()
+            q = _UvcXuQuery(
+                UVC_XU_UNIT, selector, query, size, ctypes.addressof(buf)
+            )
+            fcntl.ioctl(fd, _UVCIOC_CTRL_QUERY, q)
+            return list(buf), None
+        buf = (ctypes.c_ubyte * len(data))(*data)
+        q = _UvcXuQuery(
+            UVC_XU_UNIT, selector, query, len(data), ctypes.addressof(buf)
+        )
+        fcntl.ioctl(fd, _UVCIOC_CTRL_QUERY, q)
+        return list(buf), None
+    except OSError as exc:
+        return None, str(exc)
+    finally:
+        os.close(fd)
 
 LABELS = {
     "brightness": "brightness",
@@ -329,6 +400,32 @@ def read_device():
             res = RES_BY_SIZE.get(size)
             if res:
                 info["resolution"] = res
+
+    vendor_current = {}
+    vendor_available = False
+    data, _err = xu_control(dev_path, UVC_XU_FOV_PICKUP)
+    if data is not None:
+        vendor_available = True
+        if len(data) >= 4:
+            fov = data[2] | (data[3] << 8)
+            if fov in (65, 78, 95):
+                vendor_current["fov"] = str(fov)
+        if len(data) >= 7:
+            pickup = data[5] | (data[6] << 8)
+            if pickup in (0, 90):
+                vendor_current["pickup_mode"] = str(pickup)
+    data, _err = xu_control(dev_path, UVC_XU_HFLIP)
+    if data is not None:
+        vendor_available = True
+        if data:
+            vendor_current["horizontal_flip"] = "on" if data[0] else "off"
+    data, _err = xu_control(dev_path, UVC_XU_HDR)
+    if data is not None:
+        vendor_available = True
+        if data:
+            vendor_current["hdr"] = "on" if data[0] else "off"
+    info["vendor_available"] = vendor_available
+    info["vendor_current"] = vendor_current
     return info
 
 
@@ -385,6 +482,10 @@ def merge_device_into_state(state, devinfo):
     if res and state.get("resolution") != res:
         state["resolution"] = res
         changed = True
+    for state_key, new in (devinfo.get("vendor_current") or {}).items():
+        if state.get(state_key) != new:
+            state[state_key] = new
+            changed = True
     return changed
 
 
@@ -450,7 +551,10 @@ def typed_state(state, ranges):
 def stored_only_keys(devinfo):
     if not devinfo.get("connected"):
         return []
-    out = ["hdr", "fov", "pickup_mode"]
+    vendor = bool(devinfo.get("vendor_available"))
+    out = []
+    if not vendor:
+        out.extend(["hdr", "fov", "pickup_mode"])
     if not has_ctrl(devinfo, ["power_line_frequency"]):
         out.append("anti_flicker")
     if not has_ctrl(devinfo, WB_AUTO_CONTROLS) or not has_ctrl(
@@ -471,7 +575,9 @@ def stored_only_keys(devinfo):
         ("pan", "pan_absolute"),
         ("horizontal_flip", "horizontal_flip"),
     ):
-        if not has_ctrl(devinfo, [ctrl_name]):
+        if not has_ctrl(devinfo, [ctrl_name]) and not (
+            key == "horizontal_flip" and vendor
+        ):
             out.append(key)
     return out
 
@@ -505,6 +611,7 @@ class Applier(object):
     def __init__(self, devinfo):
         self.devinfo = devinfo
         self.dev = (devinfo.get("device") or "") if devinfo.get("connected") else ""
+        self.vendor_available = bool(devinfo.get("vendor_available"))
         self.notes = []
 
     def set_ctrl(self, names, value, label=None):
@@ -520,6 +627,10 @@ class Applier(object):
             return False
         return True
 
+    def has_ctrl(self, names):
+        controls = self.devinfo.get("controls") or {}
+        return any(name in controls for name in names)
+
     def set_resolution(self, resolution):
         if not self.dev:
             return False
@@ -528,7 +639,60 @@ class Applier(object):
             self.dev, ["--set-fmt-video=width=%d,height=%d" % (width, height)]
         )
         if err:
+            if "busy" in err.lower():
+                err = "camera is busy (close the video viewer to change resolution)"
             self.notes.append("resolution: %s" % err)
+            return False
+        return True
+
+    def set_xu_byte(self, selector, value, label):
+        data, err = xu_control(self.dev, selector, UVC_GET_CUR)
+        if data is None:
+            self.notes.append("%s: %s" % (label, err))
+            return False
+        if not data:
+            self.notes.append("%s: empty UVC control" % label)
+            return False
+        data[0] = 1 if value else 0
+        _res, err = xu_control(self.dev, selector, UVC_SET_CUR, data)
+        if err:
+            self.notes.append("%s: %s" % (label, err))
+            return False
+        return True
+
+    def set_xu_fov(self, fov):
+        data, err = xu_control(self.dev, UVC_XU_FOV_PICKUP, UVC_GET_CUR)
+        if data is None:
+            self.notes.append("field of view: %s" % err)
+            return False
+        if len(data) < 4:
+            self.notes.append("field of view: short UVC control reply")
+            return False
+        data[0] = 0
+        data[1] = 1
+        data[2] = fov & 0xFF
+        data[3] = (fov >> 8) & 0xFF
+        data[4] = 0
+        _res, err = xu_control(self.dev, UVC_XU_FOV_PICKUP, UVC_SET_CUR, data)
+        if err:
+            self.notes.append("field of view: %s" % err)
+            return False
+        return True
+
+    def set_xu_pickup(self, pickup):
+        data, err = xu_control(self.dev, UVC_XU_FOV_PICKUP, UVC_GET_CUR)
+        if data is None:
+            self.notes.append("pick-up mode: %s" % err)
+            return False
+        if len(data) < 7:
+            self.notes.append("pick-up mode: short UVC control reply")
+            return False
+        data[3] = 0
+        data[5] = pickup & 0xFF
+        data[6] = (pickup >> 8) & 0xFF
+        _res, err = xu_control(self.dev, UVC_XU_FOV_PICKUP, UVC_SET_CUR, data)
+        if err:
+            self.notes.append("pick-up mode: %s" % err)
             return False
         return True
 
@@ -546,7 +710,19 @@ def apply_after_set(key, state, ap):
         ap.set_ctrl([key], state.get(key, DEFAULTS[key]), LABELS[key])
     elif key == "horizontal_flip":
         on = state.get("horizontal_flip") == "on"
-        ap.set_ctrl(["horizontal_flip"], 1 if on else 0, LABELS["horizontal_flip"])
+        if ap.has_ctrl(["horizontal_flip"]):
+            ap.set_ctrl(["horizontal_flip"], 1 if on else 0, LABELS["horizontal_flip"])
+        elif ap.vendor_available:
+            ap.set_xu_byte(UVC_XU_HFLIP, on, LABELS["horizontal_flip"])
+    elif key == "hdr":
+        if ap.vendor_available:
+            ap.set_xu_byte(UVC_XU_HDR, state.get("hdr") == "on", "optimize brightness")
+    elif key == "fov":
+        if ap.vendor_available:
+            ap.set_xu_fov(parse_int(state.get("fov"), 95))
+    elif key == "pickup_mode":
+        if ap.vendor_available:
+            ap.set_xu_pickup(90 if state.get("pickup_mode") == "90" else 0)
     elif key == "zoom":
         ap.set_ctrl(["zoom_absolute"], state.get("zoom", "100"), LABELS["zoom"])
     elif key in ("tilt", "pan"):
@@ -872,6 +1048,7 @@ def main(argv):
         state = load_state()
         if devinfo.get("connected"):
             merge_device_into_state(state, devinfo)
+        old_resolution = state.get("resolution")
         try:
             canonical = validate_and_store(key, tokens, state, devinfo["ranges"])
         except ValueError as exc:
@@ -879,6 +1056,8 @@ def main(argv):
             return 2
         ap = Applier(devinfo)
         apply_after_set(canonical, state, ap)
+        if canonical == "resolution" and any(n.startswith("resolution:") for n in ap.notes):
+            state["resolution"] = old_resolution
         try:
             save_state(state)
         except RuntimeError as exc:

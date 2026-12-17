@@ -72,6 +72,9 @@ for arg in args:
         save()
         sys.exit(0)
     if arg.startswith("--set-fmt-video="):
+        if os.environ.get("FAKE_V4L2_FAIL_FMT"):
+            sys.stderr.write("VIDIOC_S_FMT: failed: Device or resource busy\n")
+            sys.exit(1)
         spec = arg.split("=", 1)[1]
         parts = dict(p.split("=", 1) for p in spec.split(","))
         state["format"] = [int(parts["width"]), int(parts["height"])]
@@ -570,6 +573,35 @@ class CtlTest(unittest.TestCase):
         self.assertTrue(os.path.isfile(new_state))
         with open(new_state, "r", encoding="utf-8") as fh:
             self.assertIn("brightness=70\n", fh.read())
+
+    def test_white_balance_automatic_control_name(self):
+        state = self.read_device()
+        state["controls"]["white_balance_automatic"] = state["controls"].pop("white_balance_temperature_auto")
+        self.write_device(state)
+        self.clear_log()
+        data = self.set("white_balance_mode", "manual")
+        self.assertEqual(data["state"]["white_balance_mode"], "manual")
+        lines = [l for l in self.log_lines() if "--set-ctrl" in l]
+        self.assertTrue(any("white_balance_automatic=0" in l for l in lines))
+        self.assertTrue(any("white_balance_temperature=4500" in l for l in lines))
+        self.clear_log()
+        data = self.set("white_balance_mode", "auto")
+        self.assertEqual(data["state"]["white_balance_mode"], "auto")
+        lines = [l for l in self.log_lines() if "--set-ctrl" in l]
+        self.assertTrue(any("white_balance_automatic=1" in l for l in lines))
+        self.assertFalse(any("white_balance_temperature=" in l for l in lines))
+        self.assertNotIn("white_balance", data["stored_only"])
+
+    def test_resolution_busy_keeps_old_value_and_explains(self):
+        env = dict(self.env)
+        env["FAKE_V4L2_FAIL_FMT"] = "1"
+        out = self.run_ctl("set", "resolution", "2K", env=env).stdout
+        data = json.loads(out)
+        self.assertEqual(data["state"]["resolution"], "1080P")
+        self.assertTrue(any("close the video viewer" in n for n in data["notes"]))
+        self.assertEqual(self.read_device()["format"], [1920, 1080])
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            self.assertIn("resolution=1080P\n", fh.read())
 
     def test_existing_state_file_is_compatible(self):
         with open(self.state_file, "w", encoding="utf-8") as fh:

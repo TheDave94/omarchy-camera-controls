@@ -38,6 +38,7 @@ toggle, `r` refreshes, `v`/`i`/`s` (or `1`/`2`/`3`) switch tabs, `Esc` closes.
 - Omarchy or Nixarchy desktop (Quickshell shell plugin API).
 - `python3` on the session `PATH` (provided by both Omarchy and Nixarchy).
 - `v4l2-ctl` from **v4l-utils** on the session `PATH`:
+- Note: on NixOS `nix profile add nixpkgs#v4l-utils` installs it per-user without a rebuild.
   - Omarchy / Arch: `sudo pacman -S v4l-utils`
   - Nixarchy / NixOS: add `pkgs.v4l-utils` to `environment.systemPackages`.
 - Node.js is only needed for the optional Store.js test in `bin/verify.sh`.
@@ -107,10 +108,10 @@ is read so settings carry over.
 | Auto White Balance + temperature | `white_balance_temperature_auto`, `white_balance_temperature` |
 | Auto Focus + focus | `focus_auto`, `focus_absolute` |
 | Anti-Flicker off / 50 / 60 Hz | `power_line_frequency` 0 / 1 / 2 (off keeps the last frequency, default 60) |
-| Resolution | `--set-fmt-video=width=…,height=…` and `--get-fmt-video` |
+| Resolution | `--set-fmt-video=width=…,height=…` and `--get-fmt-video`; the video viewer must be closed while changing format (V4L2 returns EBUSY while streaming) |
 | Zoom / Tilt / Pan | `zoom_absolute`, `tilt_absolute`, `pan_absolute` |
-| Horizontal Flip | `horizontal_flip` when the camera exposes it; otherwise stored |
-| Optimize Brightness (HDR), Field of view, Pick-Up Mode | vendor UVC extension controls (no standard V4L2 control), stored in state |
+| Horizontal Flip | standard `horizontal_flip` if exposed, else UVC extension unit 6 selector `0x11` |
+| Optimize Brightness (HDR), Field of view, Pick-Up Mode | UVC extension unit 6 selectors `0x13` / `0x10` via `UVCIOC_CTRL_QUERY` on the video node; stored in state when unavailable |
 
 The device is auto-detected from `/sys/class/video4linux/*/name` (Anker /
 PowerConf / C200 / A3369). Set `CAMERA_CONTROLS_DEVICE=/dev/videoN` to choose

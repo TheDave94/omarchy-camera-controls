@@ -896,10 +896,12 @@ Panel {
 
                     Column {
                       anchors.centerIn: parent
+                      width: parent.width
                       spacing: 1
 
                       Txt {
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
                         text: "T " + root.formatDegrees(root.tilt)
                         color: root.dim
                         font.pixelSize: Style.font.caption
@@ -907,7 +909,8 @@ Panel {
                       }
 
                       Txt {
-                        anchors.horizontalCenter: parent.horizontalCenter
+                        width: parent.width
+                        horizontalAlignment: Text.AlignHCenter
                         text: "P " + root.formatDegrees(root.pan)
                         color: root.dim
                         font.pixelSize: Style.font.caption

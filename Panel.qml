@@ -854,96 +854,95 @@ Panel {
 
               Item {
                 width: parent.width
-                implicitHeight: dpad.implicitHeight + Style.space(6)
+                implicitHeight: dpad.height + Style.space(6)
 
-                Grid {
+                Item {
                   id: dpad
+                  width: Style.space(30) + Style.space(6) + Style.space(86) + Style.space(6) + Style.space(30)
+                  height: Style.space(30) + Style.space(52) + Style.space(30)
                   anchors.horizontalCenter: parent.horizontalCenter
                   y: Style.space(3)
-                  columns: 3
-                  columnSpacing: Style.space(6)
-                  rowSpacing: Style.space(4)
 
-                  Item { width: Style.space(30); height: width }
-
-                  PanelActionButton {
-                    iconText: "▲"
-                    tooltipText: "Tilt up 1°"
+                  component ArrowButton: PanelActionButton {
                     foreground: root.foreground
                     fontFamily: root.fontFamily
                     bordered: true
                     size: Style.space(30)
                     fontSize: Style.font.bodySmall
+                  }
+
+                  ArrowButton {
+                    iconText: "▲"
+                    tooltipText: "Tilt up 1°"
+                    anchors.top: parent.top
+                    anchors.horizontalCenter: parent.horizontalCenter
                     onClicked: root.nudgeTilt(1)
                   }
 
-                  Item { width: Style.space(30); height: width }
+                  Row {
+                    anchors.verticalCenter: parent.verticalCenter
+                    anchors.horizontalCenter: parent.horizontalCenter
+                    spacing: Style.space(6)
 
-                  PanelActionButton {
-                    iconText: "◀"
-                    tooltipText: "Pan left 1°"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    bordered: true
-                    size: Style.space(30)
-                    fontSize: Style.font.bodySmall
-                    onClicked: root.nudgePan(-1)
-                  }
-
-                  Item {
-                    width: Style.space(86)
-                    height: Style.space(52)
-
-                    Column {
-                      anchors.centerIn: parent
-                      width: parent.width
-                      spacing: 1
-
-                      Txt {
-                        width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "T " + root.formatDegrees(root.tilt)
-                        color: root.dim
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
+                    Item {
+                      width: Style.space(30)
+                      height: Style.space(52)
+                      ArrowButton {
+                        iconText: "◀"
+                        tooltipText: "Pan left 1°"
+                        anchors.centerIn: parent
+                        onClicked: root.nudgePan(-1)
                       }
+                    }
 
-                      Txt {
+                    Item {
+                      width: Style.space(86)
+                      height: Style.space(52)
+
+                      Column {
+                        anchors.centerIn: parent
                         width: parent.width
-                        horizontalAlignment: Text.AlignHCenter
-                        text: "P " + root.formatDegrees(root.pan)
-                        color: root.dim
-                        font.pixelSize: Style.font.caption
-                        font.bold: true
+                        spacing: 1
+
+                        Txt {
+                          width: parent.width
+                          horizontalAlignment: Text.AlignHCenter
+                          text: "T " + root.formatDegrees(root.tilt)
+                          color: root.dim
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+
+                        Txt {
+                          width: parent.width
+                          horizontalAlignment: Text.AlignHCenter
+                          text: "P " + root.formatDegrees(root.pan)
+                          color: root.dim
+                          font.pixelSize: Style.font.caption
+                          font.bold: true
+                        }
+                      }
+                    }
+
+                    Item {
+                      width: Style.space(30)
+                      height: Style.space(52)
+                      ArrowButton {
+                        iconText: "▶"
+                        tooltipText: "Pan right 1°"
+                        anchors.centerIn: parent
+                        onClicked: root.nudgePan(1)
                       }
                     }
                   }
 
-                  PanelActionButton {
-                    iconText: "▶"
-                    tooltipText: "Pan right 1°"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    bordered: true
-                    size: Style.space(30)
-                    fontSize: Style.font.bodySmall
-                    onClicked: root.nudgePan(1)
-                  }
-
-                  Item { width: Style.space(30); height: width }
-
-                  PanelActionButton {
+                  ArrowButton {
                     iconText: "▼"
                     tooltipText: "Tilt down 1°"
-                    foreground: root.foreground
-                    fontFamily: root.fontFamily
-                    bordered: true
-                    size: Style.space(30)
-                    fontSize: Style.font.bodySmall
+                    anchors.bottom: parent.bottom
+                    anchors.horizontalCenter: parent.horizontalCenter
                     onClicked: root.nudgeTilt(-1)
                   }
-
-                  Item { width: Style.space(30); height: width }
                 }
               }
 

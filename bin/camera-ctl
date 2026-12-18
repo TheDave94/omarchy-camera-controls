@@ -22,6 +22,7 @@ import os
 import re
 import subprocess
 import sys
+import tempfile
 
 HOME = os.environ.get("HOME", ".")
 STATE_OVERRIDE = os.environ.get("CAMERA_CONTROLS_STATE") or os.environ.get("ANKERWORK_STATE")
@@ -247,18 +248,29 @@ def load_state():
 
 def save_state(state):
     path = state_path()
-    parent = os.path.dirname(path)
-    if parent:
-        try:
-            os.makedirs(parent, exist_ok=True)
-        except OSError as exc:
-            raise RuntimeError("cannot create state folder: %s" % exc)
+    parent = os.path.dirname(path) or "."
     try:
-        with open(path, "w", encoding="utf-8") as fh:
+        os.makedirs(parent, exist_ok=True)
+    except OSError as exc:
+        raise RuntimeError("cannot create state folder: %s" % exc)
+    tmp_path = None
+    try:
+        fd, tmp_path = tempfile.mkstemp(prefix=".state-", dir=parent)
+        with os.fdopen(fd, "w", encoding="utf-8") as fh:
             for key in sorted(state):
                 fh.write("%s=%s\n" % (key, state[key]))
+            fh.flush()
+            os.fsync(fh.fileno())
+        os.replace(tmp_path, path)
+        tmp_path = None
     except OSError as exc:
         raise RuntimeError("cannot save settings: %s" % exc)
+    finally:
+        if tmp_path:
+            try:
+                os.unlink(tmp_path)
+            except OSError:
+                pass
 
 
 def find_device():

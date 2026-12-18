@@ -603,6 +603,21 @@ class CtlTest(unittest.TestCase):
         with open(self.state_file, "r", encoding="utf-8") as fh:
             self.assertIn("resolution=1080P\n", fh.read())
 
+    def test_save_is_atomic_and_replaces_state_symlink(self):
+        victim = os.path.join(self.dir, "victim.txt")
+        with open(victim, "w", encoding="utf-8") as fh:
+            fh.write("do not touch\n")
+        os.symlink(victim, self.state_file)
+        data = self.set("brightness", "70")
+        self.assertEqual(data["state"]["brightness"], 70)
+        with open(victim, "r", encoding="utf-8") as fh:
+            self.assertEqual(fh.read(), "do not touch\n")
+        self.assertFalse(os.path.islink(self.state_file))
+        with open(self.state_file, "r", encoding="utf-8") as fh:
+            self.assertIn("brightness=70\n", fh.read())
+        leftovers = [n for n in os.listdir(self.dir) if n.startswith(".state-")]
+        self.assertEqual(leftovers, [])
+
     def test_existing_state_file_is_compatible(self):
         with open(self.state_file, "w", encoding="utf-8") as fh:
             fh.write("hdr=on\nfov=78\npickup_mode=90\nfocus_mode=manual\nfocus=500\n")
